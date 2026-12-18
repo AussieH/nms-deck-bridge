@@ -23,7 +23,7 @@ from nmspy.decorators import main_loop, on_fully_booted
 
 logger = getLogger("NMSDeck")
 
-VERSION = "0.6.2"
+VERSION = "0.6.5"
 PROTOCOL = 1
 OUT_DIR = os.path.join(os.environ.get("APPDATA", os.path.expanduser("~")), "NMSDeck")
 STATE = os.path.join(OUT_DIR, "state.json")
@@ -231,10 +231,11 @@ def _tech(base, anchor):
 # cGcSimulation::mpSolarSystem is the game's own pointer to the solar system the player is in, and a game update can
 # move it. NMS.py 179105 and build 179666 have it at 0x24DFE0; build 180383 (the 2026-09-30 update) has it at
 # 0x25E020, where cGcSimulation::Update reads it to hand to cGcSolarSystem::Update: cGcSimulation grew 0x10040 before
-# it, while the solar system's own layout (size, planets, the offsets below) stayed as it was. The places known are
+# it, while the solar system's own layout (size, planets, the offsets below) stayed as it was. Build 187408 (the
+# 2026-12-03 update) moved it 0x80 further, to 0x25E0A0 (found by the search in game, 2026-12-16). The places known are
 # tried newest first, and the pointer is only taken when what it points at is the system the player is in. If none
 # is, a window of cGcSimulation is searched for a pointer that is, at most every SEARCH_EVERY seconds.
-SIM_SOLAR_SYSTEM = (0x25E020, 0x24DFE0)
+SIM_SOLAR_SYSTEM = (0x25E0A0, 0x25E020, 0x24DFE0)
 SIM_SEARCH, SEARCH_CHUNK = (0x240000, 0x280000), 0x10000
 SEARCH_EVERY = 60.0   # a search reads 256 KB and follows every pointer in it: rare, so it never stutters the game
 SYS_TRADING, SYS_CONFLICT, SYS_PLANETS, SYS_STAR = 0x2520, 0x2530, 0x2544, 0x2550   # cGcSolarSystemData
@@ -526,6 +527,43 @@ def _game_build(exe=None):
         return None
 
 
+# ---- where the game keeps things, by game build ----------------------------------------------------------------------
+# NMS.py finds the game's data block (cGcApplication::mpData) by a pattern, which survives updates, but the offsets
+# inside it come from its own struct definitions, made for one game build. Another mod can bring its own, older NMS.py
+# and load the bridge into it (Absolute Flight 0.4.1 runs NMS.py 181442 in the game's process), and then the player
+# state is 0x40 off, the simulation 0x690 and the player environment 0x700 on build 187408. For the builds listed
+# here the bridge works the places out itself, from the data block; for any other build it takes NMS.py's.
+# Offsets from NMS.py 187080 (made for build 187408): Data::mGameState, cGcGameState::mPlayerState,
+# Data::mSimulation, cGcSimulation::mEnvironment, cGcEnvironment::mPlayerEnvironment.
+LAYOUTS = {
+    "187408": {"game_state": 0xEB0, "player_state": 0xAAD0, "simulation": 0x4CD620, "environment": 0xAC930,
+               "player_environment": 0x8C0},
+}
+_build = None
+
+
+def _layout():
+    global _build
+    if _build is None:
+        _build = _game_build() or ""
+    return LAYOUTS.get(_build)
+
+
+def _places():
+    """(player state, simulation, player environment) addresses, each None when the game does not have it yet."""
+    lay = _layout()
+    if lay is not None:
+        data = gameData.data
+        if data is None:
+            return None, None, None
+        d = ctypes.addressof(data)
+        sim = d + lay["simulation"]
+        return (d + lay["game_state"] + lay["player_state"], sim,
+                sim + lay["environment"] + lay["player_environment"])
+    ps, sim, env = gameData.player_state, gameData.simulation, gameData.player_environment
+    return tuple(None if o is None else ctypes.addressof(o) for o in (ps, sim, env))
+
+
 # ---- speed -----------------------------------------------------------------------------------------------------------
 # The player's transform (cGcPlayerEnvironment::mPlayerTM): three direction rows of length 1, at right angles, then the
 # position. Found by that shape near the start of the player environment, not at a fixed offset, in case it has moved.
@@ -628,13 +666,22 @@ def _power(ship_addr):
     return value if 0 <= value <= 3 else None
 
 
+# cGcPlayerState::maCustomShipNames, 12 names of 0x20: 0x1AD93 up to build 180383, 0x1AE03 from build 187408 (the
+# 2026-12-03 update, per NMS.py 187080; the name read empty from then). Newest first; a place is taken when it reads as
+# a name.
+SHIP_NAMES = (0x1AE03, 0x1AD93)
+
+
 def _ship_info(base, anchor, primary):
     """The flown ship's name and class (0 C, 1 B, 2 A, 3 S, from its technology inventory), or None."""
     if primary is None or not (0 <= primary < SHIP_COUNT):
         return None
-    raw_name = _safe(base + anchor + (0x1AD93 - NMSPY_ANCHOR) + primary * 0x20, 0x20)
+    name = None
+    for at in SHIP_NAMES[:1] if _layout() is not None else SHIP_NAMES:   # a known build: only its own place
+        name = _name(_safe(base + anchor + (at - NMSPY_ANCHOR) + primary * 0x20, 0x20), 0x20)
+        if name:
+            break
     cls = _store_class(base + anchor + SHIP_TECH_REL + primary * STORE)
-    name = _name(raw_name, 0x20)
     return {"name": name, "class": cls} if name or cls is not None else None
 
 
@@ -692,22 +739,20 @@ class NMSDeckBridge(Mod):
             return None
 
     def _snapshot(self):
-        ps = self._read("player_state", lambda: gameData.player_state)
+        ps, sim, env = self._read("places", _places) or (None, None, None)
         base = {"protocol": PROTOCOL, "mod": VERSION, "at": time.time()}
         if ps is None:
             return {**base, "inGame": False}
-        state = self._read("player_state_block", lambda: _player_block(ctypes.addressof(ps)))
+        state = self._read("player_state_block", lambda: _player_block(ps))
         if state is None:
             return {**base, "inGame": False, "why": "the player state could not be found in memory"}
-        suit, ship, primary = self._read("tech", lambda: _tech(ctypes.addressof(ps), _anchor)) or ({}, {}, None)
-        sim = self._read("simulation", lambda: gameData.simulation)
+        suit, ship, primary = self._read("tech", lambda: _tech(ps, _anchor)) or ({}, {}, None)
         loc = state.get("location") or {}
         t = time.monotonic()
         self._trace = trace = [f"  simulation {'found' if sim is not None else 'not found'}"]
-        system, planet = (self._read("world", lambda: _world(ctypes.addressof(sim), loc, trace, t)) or (None, None)) if sim is not None else (None, None)
-        env = self._read("player_environment", lambda: gameData.player_environment)
-        pos = self._read("position", lambda: _position(ctypes.addressof(env))) if env is not None else None
-        where = self._read("where", lambda: _where(ctypes.addressof(env))) if env is not None else None
+        system, planet = (self._read("world", lambda: _world(sim, loc, trace, t)) or (None, None)) if sim is not None else (None, None)
+        pos = self._read("position", lambda: _position(env)) if env is not None else None
+        where = self._read("where", lambda: _where(env)) if env is not None else None
         flying = self._ship and t - self._ship_t < POWER_FRESH
         power = self._read("power", lambda: _power(self._ship)) if flying else None
         scale = SPEED_SCALE_EXOCRAFT if where and where["stable"] == IN_EXOCRAFT else SPEED_SCALE
@@ -720,7 +765,7 @@ class NMSDeckBridge(Mod):
             "suit": suit,          # {lifeSupport, hazard}: 0..1
             "shipTech": ship,      # {launch, pulse, hyperdrive, deflector}: 0..1, for the ship being flown
             "primaryShip": primary,
-            "shipInfo": self._read("shipInfo", lambda: _ship_info(ctypes.addressof(ps), _anchor, primary)),   # {name, class 0..3}
+            "shipInfo": self._read("shipInfo", lambda: _ship_info(ps, _anchor, primary)),   # {name, class 0..3}
             "system": system,      # {economy, wealth, conflict, race, star, planets}: the game's enum numbers
             # {name, type, weather, flora, fauna, resources, richResources, scrap}: the game's own words, or None in space
             "planet": planet,

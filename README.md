@@ -39,6 +39,9 @@ Written against game build 179666 with NMS.py 179105.0. 0.6.1 follows build 1803
 solar system pointer.
 0.6.2 keeps writing the state file while another program holds it open (iCUE's file watcher, for the NMS
 Dashboard widget, refused the rename into place): after two short retries it rewrites the file in place.
+0.6.3 follows build 187408 (2026-12-03), which moved the solar system pointer again. 0.6.5 reads the ship's name
+again (build 187408 moved it) and no longer takes the places of the game's main structures from whichever NMS.py it
+runs under: for the builds it knows it works them out itself, so it reads right inside another mod's older NMS.py too.
 
 ## Installing
 
@@ -49,6 +52,16 @@ The NMS Deck plugin installs it for you: **Install the bridge** in any NMS Deck 
 2. Put `nms_deck_bridge.py` in the mods folder NMS.py is set to: `mod_dir` in
    `%APPDATA%\pymhf\nmspy\pymhf.local.toml`. Running `pymhf run nmspy` once asks for it if it is not set.
 3. Start the game through NMS.py: `pymhf run nmspy`.
+
+### With Absolute Flight
+
+Absolute Flight brings its own NMS.py, which it loads into the game
+itself. Starting the game through `pymhf run nmspy` as well loads a second one, and the game crashes after the splash
+screen. Run the bridge inside Absolute Flight's instead (NMS Deck 0.3.1 and later do this for you):
+
+1. Put `nms_deck_bridge.py` in `GAMEDATA\MODS\AbsoluteFlight\mod\release` in the game's folder, beside
+   `absolute_hotas.py`.
+2. Start the game from Steam, not through `pymhf run nmspy`.
 
 ## The state file
 
